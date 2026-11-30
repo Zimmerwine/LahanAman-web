@@ -1988,8 +1988,12 @@
   // =========================================================================
   // 10. INSPEKSI KLIK PETA & SINKRONISASI BACKEND (/api/query)
   // =========================================================================
+  function sedangModeGambarKavling() {
+    return Boolean(state.isDrawingKavling || (map.pm && map.pm.globalDrawModeEnabled()));
+  }
+
   async function inspeksiTitikPeta(latlng, rawPropsOverride) {
-    if (!latlng) return;
+    if (!latlng || sedangModeGambarKavling()) return;
 
     const utm = latLngToUtm49s(latlng);
     const inLat = document.getElementById("input-lat");
@@ -2396,6 +2400,313 @@
     }
   }
 
+  function normalisasiGeometriKavlingInput(rawGeom) {
+    if (!rawGeom || typeof rawGeom !== "object") return null;
+    let geom = rawGeom.type === "Feature" ? rawGeom.geometry : rawGeom;
+    if (!geom || (geom.type !== "Polygon" && geom.type !== "MultiPolygon")) return null;
+    if (typeof turf === "undefined") return geom;
+
+    try {
+      const cleaned = turf.cleanCoords({ type: "Feature", properties: {}, geometry: geom });
+      if (cleaned && cleaned.geometry) {
+        geom = cleaned.geometry;
+      }
+      if (geom.type === "Polygon") {
+        const kinks = turf.kinks({ type: "Feature", properties: {}, geometry: geom });
+        if (kinks && Array.isArray(kinks.features) && kinks.features.length > 0) {
+          const unkinked = turf.unkinkPolygon({ type: "Feature", properties: {}, geometry: geom });
+          if (unkinked && Array.isArray(unkinked.features) && unkinked.features.length > 0) {
+            const polyCoords = unkinked.features
+              .map((f) => f && f.geometry && f.geometry.coordinates)
+              .filter((c) => Array.isArray(c) && c.length > 0);
+            if (polyCoords.length === 1) {
+              geom = { type: "Polygon", coordinates: polyCoords[0] };
+            } else if (polyCoords.length > 1) {
+              geom = { type: "MultiPolygon", coordinates: polyCoords };
+            }
+          }
+        }
+      }
+    } catch (_err) {
+      // Gunakan geometri asli bila normalisasi Turf gagal; backend akan memvalidasi dengan shapely.make_valid
+    }
+    return geom;
+  }
+
+  function hitungLuasPoligonMetrikM2(geom) {
+    if (!geom) return 0;
+    const AREA_FACTOR = Math.pow(111320.0, 2) * Math.cos((-7.8 * Math.PI) / 180);
+    const ringAreaDeg2 = (ring) => {
+      if (!Array.isArray(ring) || ring.length < 3) return 0;
+      let sum = 0;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const x1 = Number(ring[j][0]);
+        const y1 = Number(ring[j][1]);
+        const x2 = Number(ring[i][0]);
+        const y2 = Number(ring[i][1]);
+        if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+          sum += x1 * y2 - x2 * y1;
+        }
+      }
+      return Math.abs(sum) * 0.5;
+    };
+    const polyAreaDeg2 = (rings) => {
+      if (!Array.isArray(rings) || !rings.length) return 0;
+      let a = ringAreaDeg2(rings[0]);
+      for (let k = 1; k < rings.length; k++) a -= ringAreaDeg2(rings[k]);
+      return Math.max(0, a);
+    };
+    let deg2 = 0;
+    if (geom.type === "Polygon") {
+      deg2 = polyAreaDeg2(geom.coordinates);
+    } else if (geom.type === "MultiPolygon" && Array.isArray(geom.coordinates)) {
+      for (const poly of geom.coordinates) deg2 += polyAreaDeg2(poly);
+    }
+    if (deg2 > 0) return Number((deg2 * AREA_FACTOR).toFixed(1));
+    if (typeof turf !== "undefined") {
+      try {
+        return Number(turf.area({ type: "Feature", properties: {}, geometry: geom }).toFixed(1));
+      } catch (_e) {}
+    }
+    return 0;
+  }
+
+  async function hitungFallbackSegmenKavlingLokal(userGeom) {
+    if (typeof turf === "undefined") {
+      throw new Error("Pustaka geometri Turf.js tidak tersedia untuk pemotongan poligon lokal.");
+    }
+    if (!state.kerawananFeatures || !state.kerawananFeatures.length) {
+      try {
+        const krData = await fetchGeoJSON("Hasil Singleparts Kerawanan Longsor.geojson");
+        state.kerawananFeatures = (krData && krData.features) || [];
+      } catch (_e) {}
+    }
+    if (!state.tutupanFeatures || !state.tutupanFeatures.length) {
+      try {
+        const luData = await fetchGeoJSON("clean_tutupan_lahan_diy.geojson");
+        state.tutupanFeatures = (luData && luData.features) || [];
+      } catch (_e) {}
+    }
+
+    const userFeat = { type: "Feature", properties: {}, geometry: userGeom };
+    const uBbox = turf.bbox(userFeat);
+    const polygonAreaM2 = Math.max(hitungLuasPoligonMetrikM2(userGeom), 0.1);
+    const proporsiZona = {
+      Hijau: { luas_m2: 0, persen: 0 },
+      Kuning: { luas_m2: 0, persen: 0 },
+      Merah: { luas_m2: 0, persen: 0 },
+    };
+
+    const featuresOut = [];
+    let segIdx = 1;
+    let weightedBetaSum = 0;
+    let weightedFsSum = 0;
+    let fsMinKavling = null;
+    let fsMaxKavling = null;
+    const koridorAreaMap = {};
+
+    const toWgs84Geom = (g) => {
+      if (!g || !g.coordinates) return null;
+      const sample =
+        g.type === "Polygon"
+          ? g.coordinates[0] && g.coordinates[0][0]
+          : g.type === "MultiPolygon"
+          ? g.coordinates[0] && g.coordinates[0][0] && g.coordinates[0][0][0]
+          : null;
+      if (!sample) return null;
+      const isWgs = Math.abs(Number(sample[0])) <= 180 && Math.abs(Number(sample[1])) <= 90;
+      if (isWgs) return g;
+      const convertRing = (ring) =>
+        ring.map((pt) => {
+          const ll = utm49sToLatLng(pt);
+          return [Number(ll.lng.toFixed(6)), Number(ll.lat.toFixed(6))];
+        });
+      if (g.type === "Polygon") {
+        return { type: "Polygon", coordinates: g.coordinates.map(convertRing) };
+      }
+      if (g.type === "MultiPolygon") {
+        return { type: "MultiPolygon", coordinates: g.coordinates.map((poly) => poly.map(convertRing)) };
+      }
+      return null;
+    };
+
+    for (const feat of state.kerawananFeatures || []) {
+      const g = toWgs84Geom(feat && feat.geometry);
+      if (!g || (g.type !== "Polygon" && g.type !== "MultiPolygon")) continue;
+      const fBbox = turf.bbox({ type: "Feature", properties: {}, geometry: g });
+      if (fBbox[2] < uBbox[0] || fBbox[0] > uBbox[2] || fBbox[3] < uBbox[1] || fBbox[1] > uBbox[3]) {
+        continue;
+      }
+      let inter = null;
+      try {
+        inter =
+          turf.intersect(
+            turf.featureCollection([userFeat, { type: "Feature", properties: {}, geometry: g }])
+          ) || null;
+      } catch (_e1) {
+        try {
+          inter = turf.intersect(userFeat, { type: "Feature", properties: {}, geometry: g }) || null;
+        } catch (_e2) {
+          inter = null;
+        }
+      }
+      if (!inter || !inter.geometry) continue;
+      const luasM2 = hitungLuasPoligonMetrikM2(inter.geometry);
+      if (luasM2 <= 0) continue;
+      const persenLuas = Number(((luasM2 / polygonAreaM2) * 100).toFixed(1));
+      const p = feat.properties || {};
+
+      const skorL = Number(p.skor_lereng || 1);
+      const skorT = Number(p.skor_tanah || p["skor tanah"] || 3);
+      const skorB = Number(p.skor_batuan || 2);
+      const skorH = Number(p.skor_hujan || 3);
+      const skorLh = Number(p.skor_lahan || 3);
+      const skorAkhir = Number(
+        (p.skor_akhir != null
+          ? Number(p.skor_akhir)
+          : 0.3 * skorL + 0.25 * skorT + 0.2 * skorB + 0.15 * skorH + 0.1 * skorLh
+        ).toFixed(2)
+      );
+
+      let kat = "Hijau";
+      let zonaKode = "ZONA HIJAU";
+      let hexColor = "#10b981";
+      let borderColor = "#059669";
+      if (skorAkhir > 3.4) {
+        kat = "Merah";
+        zonaKode = "ZONA MERAH";
+        hexColor = "#ef4444";
+        borderColor = "#dc2626";
+      } else if (skorAkhir >= 2.2) {
+        kat = "Kuning";
+        zonaKode = "ZONA KUNING";
+        hexColor = "#f59e0b";
+        borderColor = "#d97706";
+      }
+
+      const betaSeg = Number(p.lereng_derajat ?? 3.0);
+      const soilStr = String(p.ket_tanah || p.jns_tnh || "Regosol");
+      const rockStr = String(p.ket_batuan || "");
+      const pedologi = evaluasiPedologiTanah(soilStr);
+      if (p.c_kpa != null) pedologi.cPrime = Number(p.c_kpa);
+      if (p.phi_deg != null) pedologi.phiPrime = Number(p.phi_deg);
+      const hujan = evaluasiCurahHujanTahunan(p.curah_hujan_mm, p.skor_hujan, p.rasio_m);
+      const tutupan = evaluasiTutupanLahan(p.ket_lahan || p.pl || "Permukiman", betaSeg);
+      const litologi = evaluasiLitologiGeologi(rockStr, rockStr);
+      const fsRes = hitungInfiniteSlopeFS(betaSeg, pedologi, hujan, tutupan, litologi);
+
+      proporsiZona[kat].luas_m2 = Number((proporsiZona[kat].luas_m2 + luasM2).toFixed(1));
+      proporsiZona[kat].persen = Number((proporsiZona[kat].persen + persenLuas).toFixed(1));
+      weightedBetaSum += betaSeg * luasM2;
+      weightedFsSum += fsRes.fs * luasM2;
+      if (fsMinKavling === null || fsRes.fs < fsMinKavling) fsMinKavling = fsRes.fs;
+      if (fsMaxKavling === null || fsRes.fs > fsMaxKavling) fsMaxKavling = fsRes.fs;
+      koridorAreaMap[fsRes.koridor] = (koridorAreaMap[fsRes.koridor] || 0) + luasM2;
+
+      const segId = `SEG-${String(segIdx).padStart(2, "0")}`;
+      featuresOut.push({
+        type: "Feature",
+        id: segId,
+        properties: {
+          segmen_id: segId,
+          zona_triase: `${zonaKode} (Skor ${skorAkhir.toFixed(2)})`,
+          zona_singkat: `Zona ${kat}`,
+          kategori_zona: kat,
+          skor_akhir: skorAkhir,
+          warna_hex: hexColor,
+          border_hex: borderColor,
+          luas_m2: luasM2,
+          persen_luas: persenLuas,
+          beta_mean: betaSeg,
+          c_kpa: pedologi.cPrime,
+          cr_kpa: Number(p.cr_kpa ?? 0),
+          phi_deg: pedologi.phiPrime,
+          gamma_sat: pedologi.gammaSat,
+          z_depth: pedologi.zDepth,
+          rasio_m: hujan.mRatio,
+          u_kpa: fsRes.uKpa,
+          q_kpa: Number(p.q_kpa ?? 15.0),
+          fs: fsRes.fs,
+          fs_awal: fsRes.fsAwal,
+          fs_pasca: fsRes.fsPasca,
+          koridor: fsRes.koridor,
+          beta_pasca: fsRes.betaPasca,
+          m_pasca: fsRes.mPasca,
+          rekomendasi_koridor: fsRes.rekomendasiKoridor,
+          sni_label: SNI_FS_TARGET_LABEL,
+          fs_label: fsRes.status,
+          spk_scores: {
+            slope: skorL,
+            soil: skorT,
+            geology: skorB,
+            rainfall: skorH,
+            landCover: skorLh,
+          },
+          score_completeness: {
+            slope: true,
+            soil: true,
+            geology: true,
+            rainfall: true,
+            landCover: true,
+          },
+          data_missing: [],
+          spk_actual: {
+            slopeDeg: p.lereng_derajat,
+            soilType: soilStr,
+            geologyUnit: rockStr,
+            rainfallMm: p.curah_hujan_mm,
+            landCover: p.ket_lahan || p.pl,
+          },
+        },
+        geometry: inter.geometry,
+      });
+      segIdx++;
+    }
+
+    const totalLuas = Number(featuresOut.reduce((acc, f) => acc + Number(f.properties.luas_m2 || 0), 0).toFixed(1));
+    const betaMeanKavling = totalLuas > 0 ? Number((weightedBetaSum / totalLuas).toFixed(2)) : 2.5;
+    const fsMeanKavling = totalLuas > 0 ? Number((weightedFsSum / totalLuas).toFixed(2)) : null;
+    const koridorDominan = Object.keys(koridorAreaMap).sort((a, b) => koridorAreaMap[b] - koridorAreaMap[a])[0] || null;
+
+    return {
+      type: "FeatureCollection",
+      status: "ok",
+      summary: {
+        total_luas_m2: totalLuas,
+        luas_poligon_m2: polygonAreaM2,
+        persen_cakupan: polygonAreaM2 > 0 ? Number(((totalLuas / polygonAreaM2) * 100).toFixed(1)) : 0,
+        jumlah_segmen: featuresOut.length,
+        beta_mean_kavling: betaMeanKavling,
+        fs_min_kavling: fsMinKavling,
+        fs_mean_kavling: fsMeanKavling,
+        fs_max_kavling: fsMaxKavling,
+        koridor_dominan: koridorDominan,
+        sni_label: SNI_FS_TARGET_LABEL,
+        proporsi_zona: proporsiZona,
+        land_use_coverage_ratio: null,
+        sensitive_indication_count: 0,
+      },
+      land_use: {
+        status: "not_evaluated",
+        available: false,
+        polygonAreaM2: polygonAreaM2,
+        coveredAreaM2: null,
+        uncoveredAreaM2: null,
+        coverageRatio: null,
+        classes: [],
+        features: [],
+        warnings: ["Evaluasi dijalankan melalui mesin pemotongan spasial lokal (fallback)."],
+      },
+      sensitive_areas: {
+        available: false,
+        items: [],
+        features: [],
+        summary: { status: "not_evaluated", detected: false, itemCount: 0 },
+      },
+      features: featuresOut,
+    };
+  }
+
   function aktifkanModeGambarKavling() {
     if (!map.pm) return;
     if (map.pm.globalDrawModeEnabled()) {
@@ -2408,13 +2719,14 @@
     map.closePopup();
     state.isDrawingKavling = true;
     sinkronStatusTombolGambar(true, Boolean(state.activeKavlingResult));
-    setLoading("Klik titik sudut poligon kavling di peta, lalu klik titik awal untuk menyelesaikan.");
+    setLoading("Klik titik sudut poligon kavling di peta (min. 3 titik), lalu klik titik awal atau klik ganda untuk menyelesaikan. Tekan Esc untuk batal.");
 
     map.pm.enableDraw("Polygon", {
       snappable: true,
-      snapDistance: 15,
-      allowSelfIntersection: false,
+      snapDistance: 14,
+      allowSelfIntersection: true,
       finishOn: "dblclick",
+      cursorMarker: true,
       templineStyle: { color: "#2563eb", weight: 2.5, dashArray: "5,5" },
       hintlineStyle: { color: "#2563eb", weight: 2, dashArray: "5,5" },
       pathOptions: {
@@ -2581,10 +2893,9 @@
             ${cakupanRendah ? "Sebagian poligon tidak tercakup layer kerawanan. Area yang tidak tercakup tidak boleh dianggap aman." : "Cakupan layer kerawanan memadai untuk evaluasi awal."}
           </div>
         </div>
-        </div>
 
         <div class="kavling-coverage-note is-low">
-          Nilai slope dan FS berasal dari atribut serta model tersimpan. Analisis ini tidak mengambil sampel raster DEM/slope per segmen; hasil FS bukan validasi geoteknik lapangan.
+          ${SNI_FS_TARGET_LABEL}. Nilai slope dan FS berasal dari atribut serta model tersimpan. Analisis ini tidak mengambil sampel raster DEM/slope per segmen; hasil FS bukan validasi geoteknik lapangan.
         </div>
 
         <div class="kavling-kpis">
@@ -2728,7 +3039,38 @@
     }
   }
 
+  function renderErrorKavlingSidebar(pesanError) {
+    const panel = document.getElementById("inspector-panel");
+    if (!panel) return;
+    panel.innerHTML = `
+      <section class="inspector-card">
+        <div class="inspector-card-header">
+          <h3>Gagal memproses poligon kavling</h3>
+          <span class="badge-count" style="background:#fee2e2;color:#b91c1c;">Perlu gambar ulang</span>
+        </div>
+        <div class="inspector-card-body">
+          <p style="font-size:12.5px;color:#334155;line-height:1.5;margin-bottom:12px;">
+            ${escapeLegendText(pesanError || "Poligon kavling tidak valid atau berada di luar cakupan data DIY.")}
+          </p>
+          <div class="kavling-actions">
+            <button type="button" class="btn btn-primary" id="btn-error-redraw-kavling">
+              <svg class="icon" aria-hidden="true"><use href="#icon-polygon"></use></svg>Gambar ulang poligon
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-error-reset-kavling">
+              <svg class="icon" aria-hidden="true"><use href="#icon-reset"></use></svg>Reset
+            </button>
+          </div>
+        </div>
+      </section>
+    `;
+    const btnRedraw = document.getElementById("btn-error-redraw-kavling");
+    if (btnRedraw) btnRedraw.addEventListener("click", () => aktifkanModeGambarKavling());
+    const btnReset = document.getElementById("btn-error-reset-kavling");
+    if (btnReset) btnReset.addEventListener("click", () => bersihkanPilihanPeta());
+  }
+
   async function prosesAnalisisKavling(geojsonGeometry) {
+    const normalizedGeometry = normalisasiGeometriKavlingInput(geojsonGeometry) || geojsonGeometry;
     try {
       state.selectedFeature = null;
       state.activeKavlingResult = null;
@@ -2736,9 +3078,9 @@
       state.inspectHighlightGroup.clearLayers();
       state.kavlingSegmentGroup.clearLayers();
       state.kavlingOutlineGroup.clearLayers();
-      state.activeKavlingGeometry = geojsonGeometry;
+      state.activeKavlingGeometry = normalizedGeometry;
       resetSpkMapState();
-      gambarBatasKavlingDiPeta(geojsonGeometry);
+      gambarBatasKavlingDiPeta(normalizedGeometry);
       map.closePopup();
       if (state.layers.admin) {
         state.layers.admin.setStyle(styleBatasAdmin);
@@ -2747,19 +3089,26 @@
       renderLoadingKavlingSidebar();
       setLoading("⏳ Memotong poligon kavling & menghitung Infinite Slope FS...");
 
-      const response = await fetch("/api/analisis-segmen-kavling", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ geometry: geojsonGeometry }),
-      });
+      let data = null;
+      try {
+        const response = await fetch("/api/analisis-segmen-kavling", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ geometry: normalizedGeometry }),
+        });
 
-      const data = await response.json();
-      if (!response.ok || data.status === "error") {
-        throw new Error(data.message || `Gagal memproses poligon kavling (HTTP ${response.status}).`);
+        const payload = await response.json();
+        if (!response.ok || payload.status === "error") {
+          throw new Error(payload.message || `Gagal memproses poligon kavling (HTTP ${response.status}).`);
+        }
+        data = payload;
+      } catch (apiErr) {
+        console.warn("[KAVLING ANALYZER] Backend tidak terjangkau atau error, beralih ke kalkulasi spasial lokal:", apiErr);
+        data = await hitungFallbackSegmenKavlingLokal(normalizedGeometry);
       }
 
       state.activeKavlingResult = data;
-      state.activeKavlingGeometry = geojsonGeometry;
+      state.activeKavlingGeometry = normalizedGeometry;
       sinkronStatusTombolGambar(false, true);
       renderSegmenKavlingDiPeta(data);
       renderPanelSegmenKavling(data);
@@ -2775,6 +3124,7 @@
       state.kavlingOutlineGroup.clearLayers();
       setLoading(null);
       sinkronStatusTombolGambar(false, false);
+      renderErrorKavlingSidebar(err && err.message ? err.message : "Gagal memproses poligon kavling.");
     }
   }
 
@@ -3414,6 +3764,7 @@
         },
         onEachFeature: (feature, layer) => {
           layer.on("click", (e) => {
+            if (sedangModeGambarKavling()) return;
             L.DomEvent.stopPropagation(e);
             inspeksiTitikPeta(e.latlng, feature.properties);
           });
@@ -3437,6 +3788,7 @@
             { sticky: true }
           );
           layer.on("click", (e) => {
+            if (sedangModeGambarKavling()) return;
             L.DomEvent.stopPropagation(e);
             inspeksiTitikPeta(e.latlng, feature.properties);
           });
@@ -3463,6 +3815,7 @@
         },
         onEachFeature: (feature, layer) => {
           layer.on("click", (e) => {
+            if (sedangModeGambarKavling()) return;
             L.DomEvent.stopPropagation(e);
             inspeksiTitikPeta(e.latlng, feature.properties);
           });
@@ -3641,9 +3994,29 @@
   });
 
   if (map.pm) {
-    map.on("pm:drawstart", () => {
+    map.on("pm:drawstart", (e) => {
       state.isDrawingKavling = true;
       sinkronStatusTombolGambar(true, Boolean(state.activeKavlingResult));
+      const workingLayer = e && e.workingLayer;
+      if (workingLayer && typeof workingLayer.on === "function") {
+        workingLayer.on("pm:vertexadded", () => {
+          try {
+            const latlngs = workingLayer.getLatLngs ? workingLayer.getLatLngs() : [];
+            const pts = Array.isArray(latlngs[0]) ? latlngs[0] : latlngs;
+            const count = Array.isArray(pts) ? pts.length : 0;
+            if (count >= 3) {
+              const ring = pts.map((ll) => [ll.lng, ll.lat]);
+              ring.push([pts[0].lng, pts[0].lat]);
+              const estM2 = hitungLuasPoligonMetrikM2({ type: "Polygon", coordinates: [ring] });
+              setLoading(
+                `Titik sudut: ${count} · Estimasi luas: ${formatAngka(estM2, 1)} m² (${formatAngka(estM2 / 10000, 3)} ha). Klik titik awal atau klik ganda untuk selesai.`
+              );
+            } else {
+              setLoading(`Titik sudut: ${count}/3 · Tambahkan minimal ${3 - count} titik lagi.`);
+            }
+          } catch (_err) {}
+        });
+      }
     });
 
     map.on("pm:drawend", () => {
@@ -3777,7 +4150,15 @@
   if (drawerBackdrop) drawerBackdrop.addEventListener("click", tutupDrawer);
 
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") tutupDrawer();
+    if (e.key === "Escape") {
+      if (sedangModeGambarKavling()) {
+        if (map.pm && map.pm.globalDrawModeEnabled()) map.pm.disableDraw();
+        state.isDrawingKavling = false;
+        sinkronStatusTombolGambar(false, Boolean(state.activeKavlingResult));
+        setLoading(null);
+      }
+      tutupDrawer();
+    }
   });
 
   window.addEventListener("resize", () => {

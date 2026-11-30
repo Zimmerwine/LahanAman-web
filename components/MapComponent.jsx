@@ -359,16 +359,43 @@ export function MapComponent({
   onInspectLocation,
   onMapReady,
   isDrawingKavling = false,
-  onResetKavling,
+  onKavlingResult,
+  onCancelDrawing,
+  kavlingResetCounter = 0,
 }) {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
   const geoJsonLayersRef = useRef({});
   const cachedDatasetsRef = useRef({});
   const highlightGroupRef = useRef(null);
+  const kavlingLayerGroupRef = useRef(null);
+  const sketchGroupRef = useRef(null);
+  const isDrawingRef = useRef(isDrawingKavling);
+  const draftVerticesRef = useRef([]);
 
   const [cursorPos, setCursorPos] = useState({ lat: -7.7956, lng: 110.3695, easting: 430500, northing: 9138000 });
   const [activeLegendMode, setActiveLegendMode] = useState("triase");
+  const [draftCount, setDraftCount] = useState(0);
+  const [isAnalyzingKavling, setIsAnalyzingKavling] = useState(false);
+
+  useEffect(() => {
+    isDrawingRef.current = isDrawingKavling;
+    if (!isDrawingKavling) {
+      draftVerticesRef.current = [];
+      setDraftCount(0);
+      if (sketchGroupRef.current) {
+        sketchGroupRef.current.clearLayers();
+      }
+    }
+  }, [isDrawingKavling]);
+
+  useEffect(() => {
+    draftVerticesRef.current = [];
+    setDraftCount(0);
+    if (sketchGroupRef.current) sketchGroupRef.current.clearLayers();
+    if (kavlingLayerGroupRef.current) kavlingLayerGroupRef.current.clearLayers();
+    if (highlightGroupRef.current) highlightGroupRef.current.clearLayers();
+  }, [kavlingResetCounter]);
 
   // Inisialisasi Peta Leaflet
   useEffect(() => {
@@ -398,9 +425,11 @@ export function MapComponent({
       }
     ).addTo(map);
 
-    // Layer Highlight klik / seleksi
+    // Layer Highlight klik / seleksi & Kavling
     const hlGroup = L.layerGroup().addTo(map);
     highlightGroupRef.current = hlGroup;
+    kavlingLayerGroupRef.current = L.layerGroup().addTo(map);
+    sketchGroupRef.current = L.layerGroup().addTo(map);
 
     mapRef.current = map;
     if (onMapReady) {
@@ -501,6 +530,123 @@ export function MapComponent({
     [onInspectLocation]
   );
 
+  const renderSketchDraft = useCallback(() => {
+    const sg = sketchGroupRef.current;
+    if (!sg) return;
+    sg.clearLayers();
+    const pts = draftVerticesRef.current;
+    if (!pts.length) return;
+
+    const latlngs = pts.map((p) => [p.lat, p.lng]);
+    if (latlngs.length >= 3) {
+      L.polygon(latlngs, {
+        color: "#1d4ed8",
+        fillColor: "#3b82f6",
+        fillOpacity: 0.25,
+        weight: 2.5,
+        dashArray: "5,5",
+        interactive: false,
+      }).addTo(sg);
+    } else if (latlngs.length === 2) {
+      L.polyline(latlngs, {
+        color: "#2563eb",
+        weight: 2.5,
+        dashArray: "5,5",
+        interactive: false,
+      }).addTo(sg);
+    }
+    latlngs.forEach((ll, idx) => {
+      L.circleMarker(ll, {
+        radius: idx === 0 ? 7 : 5,
+        fillColor: idx === 0 ? "#10b981" : "#2563eb",
+        color: "#ffffff",
+        weight: 2,
+        fillOpacity: 1,
+        interactive: false,
+      }).addTo(sg);
+    });
+  }, []);
+
+  const submitKavlingPolygon = useCallback(async () => {
+    const pts = draftVerticesRef.current;
+    if (!pts || pts.length < 3) return;
+    const ring = pts.map((p) => [Number(p.lng.toFixed(6)), Number(p.lat.toFixed(6))]);
+    ring.push([Number(pts[0].lng.toFixed(6)), Number(pts[0].lat.toFixed(6))]);
+    const geometry = { type: "Polygon", coordinates: [ring] };
+
+    if (sketchGroupRef.current) sketchGroupRef.current.clearLayers();
+    draftVerticesRef.current = [];
+    setDraftCount(0);
+    setIsAnalyzingKavling(true);
+
+    try {
+      const res = await fetch("/api/analisis-segmen-kavling", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ geometry }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.status === "error") {
+        throw new Error(data.message || "Gagal memproses poligon kavling.");
+      }
+
+      if (kavlingLayerGroupRef.current && mapRef.current) {
+        kavlingLayerGroupRef.current.clearLayers();
+        L.geoJSON(geometry, {
+          interactive: false,
+          style: {
+            color: "#38BDF8",
+            weight: 2.6,
+            dashArray: "7 5",
+            fillColor: "#38BDF8",
+            fillOpacity: 0.12,
+          },
+        }).addTo(kavlingLayerGroupRef.current);
+
+        const segLayer = L.geoJSON(data, {
+          style: (feat) => {
+            const p = feat.properties || {};
+            return {
+              color: p.border_hex || "#059669",
+              weight: 2.2,
+              fillColor: p.warna_hex || "#10b981",
+              fillOpacity: 0.58,
+            };
+          },
+          onEachFeature: (feat, lyr) => {
+            const p = feat.properties || {};
+            lyr.bindTooltip(
+              `<div style="font-size:11px;"><b>${p.segmen_id} · ${p.zona_singkat || p.kategori_zona}</b><br/>Luas: ${Number(p.luas_m2 || 0).toFixed(1)} m² (${Number(p.persen_luas || 0).toFixed(1)}%)<br/>β: ${Number(p.beta_mean || 0).toFixed(2)}° · FS: <b>${Number(p.fs || 0).toFixed(2)}</b> (${p.fs_label || "Aman"})</div>`,
+              { sticky: true }
+            );
+          },
+        }).addTo(kavlingLayerGroupRef.current);
+
+        const b = segLayer.getBounds();
+        if (b && b.isValid()) {
+          mapRef.current.flyToBounds(b.pad(0.25), { duration: 0.7, maxZoom: 17 });
+        }
+      }
+
+      if (onKavlingResult) {
+        onKavlingResult(data);
+      }
+    } catch (err) {
+      console.error("Gagal menganalisis poligon kavling:", err);
+    } finally {
+      setIsAnalyzingKavling(false);
+    }
+  }, [onKavlingResult]);
+
+  const addDraftVertex = useCallback(
+    (lat, lng) => {
+      draftVerticesRef.current = [...draftVerticesRef.current, { lat, lng }];
+      setDraftCount(draftVerticesRef.current.length);
+      renderSketchDraft();
+    },
+    [renderSketchDraft]
+  );
+
   // Global map click listener jika klik di luar poligon langsung
   useEffect(() => {
     const map = mapRef.current;
@@ -508,6 +654,10 @@ export function MapComponent({
 
     const onMapClick = (e) => {
       const { lat, lng } = e.latlng;
+      if (isDrawingRef.current) {
+        addDraftVertex(lat, lng);
+        return;
+      }
       const pt = turfPoint([lng, lat]);
 
       // Cari fitur kerawanan longsor terlebih dahulu
@@ -717,6 +867,11 @@ export function MapComponent({
 
             // Klik langsung pada poligon
             featureLayer.on("click", (e) => {
+              if (isDrawingRef.current) {
+                L.DomEvent.stopPropagation(e);
+                addDraftVertex(e.latlng.lat, e.latlng.lng);
+                return;
+              }
               L.DomEvent.stopPropagation(e);
               handlePolygonClick(p, e.latlng.lat, e.latlng.lng);
             });
@@ -746,6 +901,43 @@ export function MapComponent({
     <div className="relative h-full w-full overflow-hidden bg-slate-100">
       {/* Container Leaflet Canvas */}
       <div ref={mapContainerRef} className="h-full w-full z-0" />
+
+      {/* Toolbar Menggambar Poligon Kavling */}
+      {(isDrawingKavling || isAnalyzingKavling) && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[1000] flex items-center gap-2 rounded-xl border border-blue-300 bg-white/95 px-3.5 py-2 shadow-lg backdrop-blur-md text-xs">
+          {isAnalyzingKavling ? (
+            <span className="font-bold text-blue-700">
+              ⏳ Memotong segmen kavling &amp; menghitung Infinite Slope FS...
+            </span>
+          ) : (
+            <>
+              <span className="font-semibold text-slate-700">
+                📐 Mode Gambar Kavling: <b>{draftCount}</b> titik sudut (min. 3 titik)
+              </span>
+              <button
+                type="button"
+                disabled={draftCount < 3}
+                onClick={submitKavlingPolygon}
+                className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white shadow-xs disabled:opacity-40 hover:bg-emerald-700 transition"
+              >
+                ✓ Selesai &amp; Hitung ({draftCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  draftVerticesRef.current = [];
+                  setDraftCount(0);
+                  if (sketchGroupRef.current) sketchGroupRef.current.clearLayers();
+                  if (onCancelDrawing) onCancelDrawing();
+                }}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 transition"
+              >
+                Batal
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Bar Koordinat Real-Time (Bottom-Left) */}
       <div className="absolute bottom-3 left-3 z-[1000] flex items-center gap-2 rounded-lg border border-slate-300/80 bg-white/95 px-3 py-1.5 shadow backdrop-blur-md text-[11px] font-mono text-slate-700">

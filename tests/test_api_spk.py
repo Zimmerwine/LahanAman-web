@@ -227,6 +227,53 @@ class SPKApiTests(unittest.TestCase):
         self.assertTrue(math.isclose(payload["summary"]["luas_poligon_m2"], 90833.2, abs_tol=0.2))
         self.assertEqual(payload["summary"]["jumlah_segmen"], 9)
 
+    def test_self_intersecting_bowtie_and_feature_wrapper_are_repaired_and_fast(self):
+        import time
+
+        # Bowtie (self-intersecting) polygon around DEMO_POLYGON area
+        bowtie_feature = {
+            "type": "Feature",
+            "properties": {"name": "Bowtie Test Kavling"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [
+                        [110.40119, -7.92426],
+                        [110.40391, -7.92155],
+                        [110.40392, -7.92427],
+                        [110.40119, -7.92155],
+                        [110.40119, -7.92426],
+                    ]
+                ],
+            },
+        }
+        resp_bowtie = self.client.post(
+            "/api/analisis-segmen-kavling",
+            json={"geometry": bowtie_feature},
+        )
+        self.assertEqual(resp_bowtie.status_code, 200)
+        data_bowtie = resp_bowtie.get_json()
+        self.assertEqual(data_bowtie["status"], "ok")
+        self.assertGreater(data_bowtie["summary"]["luas_poligon_m2"], 40000.0)
+        self.assertGreater(data_bowtie["summary"]["jumlah_segmen"], 0)
+        self.assertEqual(
+            data_bowtie["summary"]["sni_label"],
+            "Syarat Aman SNI 8460:2017: FS ≥ 1,50",
+        )
+        self.assertIsNotNone(data_bowtie["summary"]["fs_min_kavling"])
+        self.assertIsNotNone(data_bowtie["summary"]["fs_mean_kavling"])
+        self.assertIsNotNone(data_bowtie["summary"]["koridor_dominan"])
+
+        # Warm benchmark for cached STRtree + prepared geometries
+        t0 = time.perf_counter()
+        resp_fast = self.client.post(
+            "/api/analisis-segmen-kavling",
+            json={"geometry": DEMO_POLYGON},
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(resp_fast.status_code, 200)
+        self.assertLess(elapsed_ms, 250.0, f"Expected warm kavling analysis < 250ms, got {elapsed_ms:.1f}ms")
+
 
 if __name__ == "__main__":
     unittest.main()

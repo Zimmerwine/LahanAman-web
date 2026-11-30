@@ -36,6 +36,8 @@ export function DashboardPage() {
   const [mapInstance, setMapInstance] = useState(null);
   const [selectedInspection, setSelectedInspection] = useState(null);
   const [isDrawingKavling, setIsDrawingKavling] = useState(false);
+  const [kavlingResult, setKavlingResult] = useState(null);
+  const [kavlingResetCounter, setKavlingResetCounter] = useState(0);
 
   // State visibilitas & transparansi layer
   const [layerVisibility, setLayerVisibility] = useState(() => {
@@ -316,6 +318,8 @@ export function DashboardPage() {
             onClick={() => {
               setIsDrawingKavling(false);
               setSelectedInspection(null);
+              setKavlingResult(null);
+              setKavlingResetCounter((c) => c + 1);
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-red-400 hover:bg-red-50 hover:text-red-700 transition"
           >
@@ -410,16 +414,103 @@ export function DashboardPage() {
             layerOpacity={layerOpacity}
             onToggleLayer={handleToggleLayer}
             onChangeLayerOpacity={handleChangeLayerOpacity}
-            onInspectLocation={setSelectedInspection}
+            onInspectLocation={(insp) => {
+              setKavlingResult(null);
+              setSelectedInspection(insp);
+            }}
             onMapReady={setMapInstance}
             isDrawingKavling={isDrawingKavling}
+            onKavlingResult={(res) => {
+              setIsDrawingKavling(false);
+              setKavlingResult(res);
+            }}
+            onCancelDrawing={() => setIsDrawingKavling(false)}
+            kavlingResetCounter={kavlingResetCounter}
           />
         </section>
 
         {/* SIDEBAR KANAN (380px): Detail Geoteknik & Audit Trail */}
         <aside className="w-[380px] shrink-0 border-l border-slate-200 bg-white/95 backdrop-blur-md flex flex-col min-h-0">
           <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
-            {!selectedInspection ? (
+            {kavlingResult ? (
+              <div className="space-y-3.5">
+                <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3.5 shadow-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-blue-800">
+                      Hasil Segmentasi Poligon Kavling
+                    </span>
+                    <span className="rounded bg-blue-100 px-2 py-0.5 font-mono text-[10px] font-bold text-blue-800">
+                      EPSG:32749
+                    </span>
+                  </div>
+                  <div className="mt-2 font-mono text-2xl font-extrabold text-slate-900">
+                    {Number(kavlingResult.summary?.luas_poligon_m2 || 0).toLocaleString("id-ID", {
+                      minimumFractionDigits: 1,
+                      maximumFractionDigits: 1,
+                    })}{" "}
+                    <span className="text-xs font-semibold text-slate-600">m²</span>
+                  </div>
+                  <div className="mt-1 text-[11px] text-slate-600">
+                    {(kavlingResult.features || []).length} segmen spasial · Cakupan SPK{" "}
+                    <b>{Number(kavlingResult.summary?.persen_cakupan || 0).toFixed(1)}%</b> · Rerata β{" "}
+                    <b>{Number(kavlingResult.summary?.beta_mean_kavling || 0).toFixed(2)}°</b>
+                  </div>
+                  <div className="mt-1.5 text-[11px] font-bold text-blue-700">
+                    {kavlingResult.summary?.sni_label || "Syarat Aman SNI 8460:2017: FS ≥ 1,50"}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-xs">
+                  <div className="flex items-center justify-between mb-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                      Matriks Segmen Kavling
+                    </h3>
+                    <span className="text-[10px] font-bold text-slate-500">
+                      {(kavlingResult.features || []).length} segmen
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-[11px]">
+                      <thead>
+                        <tr className="border-b border-slate-200 text-slate-500">
+                          <th className="py-1.5">Segmen</th>
+                          <th className="py-1.5 text-right">Luas (m²)</th>
+                          <th className="py-1.5 text-right">β</th>
+                          <th className="py-1.5 text-right">FS</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {(kavlingResult.features || []).map((f) => {
+                          const p = f.properties || {};
+                          return (
+                            <tr key={p.segmen_id}>
+                              <td className="py-1.5 font-bold text-slate-800">
+                                {p.segmen_id}{" "}
+                                <span className="block text-[10px] font-semibold text-slate-500">
+                                  {p.zona_singkat || p.kategori_zona}
+                                </span>
+                              </td>
+                              <td className="py-1.5 text-right font-mono">
+                                {Number(p.luas_m2 || 0).toFixed(1)}
+                              </td>
+                              <td className="py-1.5 text-right font-mono">
+                                {Number(p.beta_mean || 0).toFixed(2)}°
+                              </td>
+                              <td className="py-1.5 text-right font-mono">
+                                <span className="font-bold">{Number(p.fs || 0).toFixed(2)}</span>
+                                <span className="block text-[9.5px] text-slate-500">
+                                  {p.fs_label || "Aman"}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            ) : !selectedInspection ? (
               <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/80 p-6 text-center">
                 <div className="mx-auto mb-2.5 flex h-11 w-11 items-center justify-center rounded-xl border border-blue-200 bg-blue-50 text-xl">
                   🧭

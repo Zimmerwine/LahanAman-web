@@ -54,6 +54,7 @@ DATA_CACHE = {
     "batuan": [],
     "hujan": [],
     "land_use": [],
+    "strtree": {},
 }
 
 LAND_USE_FILE = "clean_tutupan_lahan_diy.geojson"
@@ -231,6 +232,104 @@ _AREA_FACTOR_M2 = (111320.0 ** 2) * math.cos(math.radians(-7.8))
 
 def _round(value, digits=1):
     return round(float(value), digits)
+
+
+def _normalize_input_geometry(payload):
+    """Extract a valid 2D Polygon/MultiPolygon from a GeoJSON geometry, Feature, or FeatureCollection payload."""
+    from shapely.geometry import shape as shp_shape
+    import shapely
+
+    if not isinstance(payload, dict):
+        return None, "Payload JSON tidak valid."
+
+    raw = payload.get("geometry") if "geometry" in payload else payload
+    if isinstance(raw, dict) and raw.get("type") == "Feature":
+        raw = raw.get("geometry")
+    elif isinstance(raw, dict) and raw.get("type") == "FeatureCollection":
+        feats = raw.get("features") or []
+        parts = []
+        for f in feats:
+            g = f.get("geometry") if isinstance(f, dict) else None
+            if isinstance(g, dict) and g.get("type") in ("Polygon", "MultiPolygon"):
+                try:
+                    p = _polygonal_geometry(shp_shape(g))
+                    if p is not None:
+                        parts.append(p)
+                except Exception:
+                    pass
+        if not parts:
+            return None, "FeatureCollection tidak berisi geometri Polygon atau MultiPolygon yang valid."
+        merged = _union_geometry(parts)
+        if merged is None or merged.is_empty or merged.area <= 0:
+            return None, "Luas geometri poligon harus lebih dari nol."
+        return merged, None
+
+    if not raw:
+        return None, "Geometri poligon kosong."
+    if not isinstance(raw, dict) or raw.get("type") not in ("Polygon", "MultiPolygon"):
+        return None, "Jenis geometri harus Polygon atau MultiPolygon."
+
+    try:
+        user_poly = shp_shape(raw)
+    except Exception as exc:
+        return None, f"Format koordinat poligon tidak valid: {exc}"
+
+    user_poly = shapely.force_2d(user_poly)
+    if not user_poly.is_valid:
+        user_poly = shapely.make_valid(user_poly)
+    user_poly = _polygonal_geometry(user_poly)
+    if user_poly is None or user_poly.is_empty or user_poly.area <= 0:
+        return None, "Luas geometri poligon harus lebih dari nol."
+    return user_poly, None
+
+
+def _get_layer_strtree(layer_key: str, features: list):
+    """Build or retrieve a cached Shapely STRtree spatial index for a polygonal dataset."""
+    cached = DATA_CACHE.get("strtree", {}).get(layer_key)
+    if cached is not None and cached.get("count") == len(features):
+        return cached
+
+    try:
+        from shapely.strtree import STRtree
+    except Exception:
+        return None
+
+    geoms = []
+    valid_indices = []
+    unsupported_count = 0
+    invalid_count = 0
+
+    for idx, feat in enumerate(features):
+        poly, _, status = _get_cached_polygonal_geom(feat)
+        if status == "unsupported":
+            unsupported_count += 1
+            continue
+        if status in ("invalid", "repaired"):
+            invalid_count += 1
+        if poly is not None:
+            geoms.append(poly)
+            valid_indices.append(idx)
+
+    tree = STRtree(geoms) if geoms else None
+    entry = {
+        "tree": tree,
+        "valid_indices": valid_indices,
+        "count": len(features),
+        "unsupported_count": unsupported_count,
+        "invalid_count": invalid_count,
+    }
+    DATA_CACHE.setdefault("strtree", {})[layer_key] = entry
+    return entry
+
+
+def _query_candidate_feature_indices(layer_key: str, features: list, query_geom) -> list:
+    """Return sorted original feature indices whose bounding boxes intersect query_geom."""
+    idx_entry = _get_layer_strtree(layer_key, features)
+    if idx_entry and idx_entry.get("tree") is not None:
+        raw_hits = idx_entry["tree"].query(query_geom)
+        valid_indices = idx_entry["valid_indices"]
+        return sorted(valid_indices[int(i)] for i in raw_hits)
+    return list(range(len(features)))
 
 
 def _polygonal_geometry(geom):
@@ -435,7 +534,13 @@ def build_land_use_report(user_poly, polygon_area_m2):
     invalid_geometry = 0
 
     u_minx, u_miny, u_maxx, u_maxy = user_poly.bounds
-    for index, feature in enumerate(dataset["features"]):
+    candidate_indices = _query_candidate_feature_indices("land_use", dataset["features"], user_poly)
+    idx_entry = DATA_CACHE.get("strtree", {}).get("land_use")
+    if idx_entry:
+        unsupported_geometry = idx_entry.get("unsupported_count", 0)
+
+    for index in candidate_indices:
+        feature = dataset["features"][index]
         if "_minx" in feature:
             if (
                 feature["_maxx"] < u_minx
@@ -446,12 +551,10 @@ def build_land_use_report(user_poly, polygon_area_m2):
                 continue
         source_poly, prep_poly, geom_status = _get_cached_polygonal_geom(feature)
         if geom_status == "unsupported":
-            unsupported_geometry += 1
+            if not idx_entry:
+                unsupported_geometry += 1
             continue
-        if geom_status == "invalid":
-            invalid_geometry += 1
-            continue
-        if geom_status == "repaired":
+        if geom_status in ("invalid", "repaired"):
             invalid_geometry += 1
         if source_poly is None or prep_poly is None:
             continue
@@ -1161,21 +1264,31 @@ def point_in_geometry(x: float, y: float, geom: dict) -> bool:
                     return True
     return False
 
-def find_feature_at_point(features: list, lng: float, lat: float, allow_nearest: bool = True):
+def find_feature_at_point(features: list, lng: float, lat: float, allow_nearest: bool = True, layer_key: str = None):
     """
-    Pencarian spasial point-in-polygon dengan akselerasi Bounding Box.
+    Pencarian spasial point-in-polygon dengan akselerasi Bounding Box / STRtree.
     Jika titik sedikit di luar poligon (toleransi tepi administrasi), gunakan fitur terdekat.
     """
     if not features:
         return None
 
-    # 1. Exact Hit dengan pre-filter BBox
-    for feat in features:
-        if "_minx" in feat:
-            if not (feat["_minx"] <= lng <= feat["_maxx"] and feat["_miny"] <= lat <= feat["_maxy"]):
-                continue
-        if point_in_geometry(lng, lat, feat.get("geometry")):
-            return feat.get("properties", {})
+    # 1. Exact Hit dengan pre-filter STRtree (bila sudah ada) atau BBox
+    idx_entry = DATA_CACHE.get("strtree", {}).get(layer_key) if layer_key else None
+    if idx_entry and idx_entry.get("tree") is not None:
+        from shapely.geometry import Point
+        pt = Point(lng, lat)
+        for tree_idx in idx_entry["tree"].query(pt):
+            feat = features[idx_entry["valid_indices"][int(tree_idx)]]
+            _, prep_poly, _ = _get_cached_polygonal_geom(feat)
+            if prep_poly is not None and prep_poly.contains(pt):
+                return feat.get("properties", {})
+    else:
+        for feat in features:
+            if "_minx" in feat:
+                if not (feat["_minx"] <= lng <= feat["_maxx"] and feat["_miny"] <= lat <= feat["_maxy"]):
+                    continue
+            if point_in_geometry(lng, lat, feat.get("geometry")):
+                return feat.get("properties", {})
 
     if not allow_nearest:
         return None
@@ -1208,13 +1321,13 @@ def endpoint_query():
         lng = float(request.args.get("lng", "110.370529"))
 
         # Cari fitur di layer kerawanan longsor master dan batas administrasi
-        kr_hit = find_feature_at_point(DATA_CACHE["kerawanan"], lng, lat, allow_nearest=True) or {}
-        adm_hit = find_feature_at_point(DATA_CACHE["admin"], lng, lat, allow_nearest=True) or {}
-        lr_hit = find_feature_at_point(DATA_CACHE["lereng"], lng, lat, allow_nearest=False) or {}
-        tn_hit = find_feature_at_point(DATA_CACHE["tanah"], lng, lat, allow_nearest=False) or {}
-        bt_hit = find_feature_at_point(DATA_CACHE["batuan"], lng, lat, allow_nearest=False) or {}
-        hj_hit = find_feature_at_point(DATA_CACHE["hujan"], lng, lat, allow_nearest=False) or {}
-        lu_hit = find_feature_at_point(DATA_CACHE["land_use"], lng, lat, allow_nearest=False) or {}
+        kr_hit = find_feature_at_point(DATA_CACHE["kerawanan"], lng, lat, allow_nearest=True, layer_key="kerawanan") or {}
+        adm_hit = find_feature_at_point(DATA_CACHE["admin"], lng, lat, allow_nearest=True, layer_key="admin") or {}
+        lr_hit = find_feature_at_point(DATA_CACHE["lereng"], lng, lat, allow_nearest=False, layer_key="lereng") or {}
+        tn_hit = find_feature_at_point(DATA_CACHE["tanah"], lng, lat, allow_nearest=False, layer_key="tanah") or {}
+        bt_hit = find_feature_at_point(DATA_CACHE["batuan"], lng, lat, allow_nearest=False, layer_key="batuan") or {}
+        hj_hit = find_feature_at_point(DATA_CACHE["hujan"], lng, lat, allow_nearest=False, layer_key="hujan") or {}
+        lu_hit = find_feature_at_point(DATA_CACHE["land_use"], lng, lat, allow_nearest=False, layer_key="land_use") or {}
         lu_name = str(lu_hit.get("pl") or lu_hit.get("tutupan_lahan") or lu_hit.get("klasifikasi") or "").strip()
 
         # Label wilayah selalu mengikuti layer administrasi resmi agar tidak
@@ -1485,27 +1598,12 @@ def endpoint_query():
 @app.route('/api/analisis-segmen-kavling', methods=['POST'])
 def endpoint_analisis():
     try:
-        from shapely.geometry import shape as shp_shape, mapping
-        import shapely
+        from shapely.geometry import mapping
 
         payload = request.get_json(silent=True)
-        if not payload or "geometry" not in payload:
-            return jsonify({"status": "error", "message": "Geometri poligon kosong."}), 400
-
-        geometry = payload["geometry"]
-        if not isinstance(geometry, dict) or geometry.get("type") not in ("Polygon", "MultiPolygon"):
-            return jsonify({
-                "status": "error",
-                "message": "Jenis geometri harus Polygon atau MultiPolygon.",
-            }), 400
-
-        user_poly = shp_shape(geometry)
-        user_poly = shapely.force_2d(user_poly)
-        if not user_poly.is_valid:
-            user_poly = shapely.make_valid(user_poly)
-        user_poly = _polygonal_geometry(user_poly)
-        if user_poly is None or user_poly.is_empty or user_poly.area <= 0:
-            return jsonify({"status": "error", "message": "Luas geometri poligon harus lebih dari nol."}), 400
+        user_poly, err_msg = _normalize_input_geometry(payload)
+        if err_msg or user_poly is None:
+            return jsonify({"status": "error", "message": err_msg or "Geometri poligon kosong."}), 400
 
         features_out = []
         seg_idx = 1
@@ -1519,9 +1617,16 @@ def endpoint_analisis():
         }
 
         weighted_beta_sum = 0.0
+        weighted_fs_sum = 0.0
+        fs_min_kavling = None
+        fs_max_kavling = None
+        koridor_area_map = {}
 
         u_minx, u_miny, u_maxx, u_maxy = user_poly.bounds
-        for feat in DATA_CACHE["kerawanan"]:
+        kr_features = DATA_CACHE["kerawanan"]
+        candidate_kr_indices = _query_candidate_feature_indices("kerawanan", kr_features, user_poly)
+        for idx in candidate_kr_indices:
+            feat = kr_features[idx]
             if "_minx" in feat:
                 if feat["_maxx"] < u_minx or feat["_minx"] > u_maxx or feat["_maxy"] < u_miny or feat["_miny"] > u_maxy:
                     continue
@@ -1591,6 +1696,13 @@ def endpoint_analisis():
                 proporsi_zona[kat]["luas_m2"] = round(proporsi_zona[kat]["luas_m2"] + luas_m2, 1)
                 proporsi_zona[kat]["persen"] = round(proporsi_zona[kat]["persen"] + persen_luas, 1)
                 weighted_beta_sum += beta_seg * luas_m2
+                weighted_fs_sum += fs_val * luas_m2
+                if fs_min_kavling is None or fs_val < fs_min_kavling:
+                    fs_min_kavling = fs_val
+                if fs_max_kavling is None or fs_val > fs_max_kavling:
+                    fs_max_kavling = fs_val
+                kor_code = fs_res["koridor"]
+                koridor_area_map[kor_code] = koridor_area_map.get(kor_code, 0.0) + luas_m2
 
                 features_out.append({
                     "type": "Feature",
@@ -1640,6 +1752,12 @@ def endpoint_analisis():
 
         total_luas = round(sum(f["properties"]["luas_m2"] for f in features_out), 1)
         beta_mean_kavling = round(weighted_beta_sum / total_luas, 2) if total_luas > 0 else 2.5
+        fs_mean_kavling = round(weighted_fs_sum / total_luas, 2) if total_luas > 0 else None
+        koridor_dominan = (
+            max(koridor_area_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            if koridor_area_map
+            else None
+        )
         land_use_report = build_land_use_report(user_poly, polygon_area_m2)
         sensitive_area_report = build_sensitive_areas(land_use_report)
 
@@ -1652,6 +1770,11 @@ def endpoint_analisis():
                 "persen_cakupan": round((total_luas / polygon_area_m2) * 100.0, 1) if polygon_area_m2 > 0 else 0.0,
                 "jumlah_segmen": len(features_out),
                 "beta_mean_kavling": beta_mean_kavling,
+                "fs_min_kavling": fs_min_kavling,
+                "fs_mean_kavling": fs_mean_kavling,
+                "fs_max_kavling": fs_max_kavling,
+                "koridor_dominan": koridor_dominan,
+                "sni_label": SNI_FS_TARGET_LABEL,
                 "proporsi_zona": proporsi_zona,
                 "land_use_coverage_ratio": land_use_report.get("coverageRatio"),
                 "sensitive_indication_count": sensitive_area_report.get("summary", {}).get("itemCount", 0),
