@@ -257,6 +257,55 @@ def _polygonal_geometry(geom):
     return None
 
 
+def _get_cached_polygonal_geom(feat):
+    """Lazily parse, validate, and prepare a feature's polygonal geometry once in memory."""
+    if "_geom_status" in feat:
+        return feat.get("_shp_poly"), feat.get("_prep_poly"), feat["_geom_status"]
+
+    from shapely.geometry import shape as shp_shape
+    from shapely.prepared import prep as shp_prep
+    import shapely
+
+    geometry = feat.get("geometry")
+    if not geometry:
+        feat["_geom_status"] = "unsupported"
+        feat["_shp_poly"] = None
+        feat["_prep_poly"] = None
+        return None, None, "unsupported"
+
+    try:
+        poly = shp_shape(geometry)
+    except Exception:
+        feat["_geom_status"] = "invalid"
+        feat["_shp_poly"] = None
+        feat["_prep_poly"] = None
+        return None, None, "invalid"
+
+    if poly.geom_type not in ("Polygon", "MultiPolygon"):
+        feat["_geom_status"] = "unsupported"
+        feat["_shp_poly"] = None
+        feat["_prep_poly"] = None
+        return None, None, "unsupported"
+
+    status = "ok"
+    if not poly.is_valid:
+        poly = shapely.make_valid(poly)
+        status = "repaired"
+
+    poly = _polygonal_geometry(poly)
+    if poly is None:
+        feat["_geom_status"] = status if status == "repaired" else "empty"
+        feat["_shp_poly"] = None
+        feat["_prep_poly"] = None
+        return None, None, feat["_geom_status"]
+
+    prep_poly = shp_prep(poly)
+    feat["_geom_status"] = status
+    feat["_shp_poly"] = poly
+    feat["_prep_poly"] = prep_poly
+    return poly, prep_poly, status
+
+
 def _union_geometry(geometries):
     import shapely
     from shapely.geometry import MultiPolygon, Polygon
@@ -385,9 +434,9 @@ def build_land_use_report(user_poly, polygon_area_m2):
     unsupported_geometry = 0
     invalid_geometry = 0
 
+    u_minx, u_miny, u_maxx, u_maxy = user_poly.bounds
     for index, feature in enumerate(dataset["features"]):
         if "_minx" in feature:
-            u_minx, u_miny, u_maxx, u_maxy = user_poly.bounds
             if (
                 feature["_maxx"] < u_minx
                 or feature["_minx"] > u_maxx
@@ -395,27 +444,18 @@ def build_land_use_report(user_poly, polygon_area_m2):
                 or feature["_miny"] > u_maxy
             ):
                 continue
-        geometry = feature.get("geometry")
-        if not geometry:
+        source_poly, prep_poly, geom_status = _get_cached_polygonal_geom(feature)
+        if geom_status == "unsupported":
             unsupported_geometry += 1
             continue
-        try:
-            source_poly = shape(geometry)
-        except Exception:
+        if geom_status == "invalid":
             invalid_geometry += 1
             continue
-        if source_poly.geom_type not in ("Polygon", "MultiPolygon"):
-            unsupported_geometry += 1
-            continue
-        if not source_poly.is_valid:
-            import shapely
-
-            source_poly = shapely.make_valid(source_poly)
+        if geom_status == "repaired":
             invalid_geometry += 1
-        source_poly = _polygonal_geometry(source_poly)
-        if source_poly is None:
+        if source_poly is None or prep_poly is None:
             continue
-        if not user_poly.intersects(source_poly):
+        if not prep_poly.intersects(user_poly):
             continue
         inter = _polygonal_geometry(user_poly.intersection(source_poly))
         if inter is None or inter.area <= 0:
@@ -673,12 +713,24 @@ def load_processed_data():
             except Exception as e:
                 print(f"[API] Error loading {fname} from disk: {e}")
 
+        # Fallback ke Hasil Singleparts jika file utama kerawanan tidak ditemukan di disk
+        if not features and key == "kerawanan":
+            alt_path = DATA_DIR / "Hasil Singleparts Kerawanan Longsor.geojson"
+            if alt_path.exists():
+                try:
+                    with open(alt_path, "r", encoding="utf-8") as f:
+                        features = json.load(f).get("features", [])
+                except Exception as e:
+                    print(f"[API] Error loading {alt_path.name} from disk: {e}")
+
         # Fallback to Web/geojson_bundle.js if empty on Vercel
         if not features:
             if bundle_cache is None:
                 bundle_cache = _load_bundle_fallback()
             if fname in bundle_cache:
                 features = bundle_cache[fname].get("features", [])
+            elif key == "kerawanan" and "Hasil Singleparts Kerawanan Longsor.geojson" in bundle_cache:
+                features = bundle_cache["Hasil Singleparts Kerawanan Longsor.geojson"].get("features", [])
 
         # Index bboxes and centroids for fast lookup
         for feat in features:
@@ -1468,23 +1520,16 @@ def endpoint_analisis():
 
         weighted_beta_sum = 0.0
 
+        u_minx, u_miny, u_maxx, u_maxy = user_poly.bounds
         for feat in DATA_CACHE["kerawanan"]:
             if "_minx" in feat:
-                # Cepat cek bbox intersection
-                u_minx, u_miny, u_maxx, u_maxy = user_poly.bounds
                 if feat["_maxx"] < u_minx or feat["_minx"] > u_maxx or feat["_maxy"] < u_miny or feat["_miny"] > u_maxy:
                     continue
 
-            try:
-                kr_poly = shp_shape(feat["geometry"])
-            except Exception:
+            kr_poly, kr_prep, _ = _get_cached_polygonal_geom(feat)
+            if kr_poly is None or kr_prep is None:
                 continue
-            if not kr_poly.is_valid:
-                kr_poly = shapely.make_valid(kr_poly)
-            kr_poly = _polygonal_geometry(kr_poly)
-            if kr_poly is None:
-                continue
-            if user_poly.intersects(kr_poly):
+            if kr_prep.intersects(user_poly):
                 inter = _polygonal_geometry(user_poly.intersection(kr_poly))
                 if inter is None or inter.is_empty or inter.area <= 0:
                     continue

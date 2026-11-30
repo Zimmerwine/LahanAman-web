@@ -2263,11 +2263,13 @@
     L.geoJSON(geometry, {
       interactive: false,
       style: {
-        color: "#0F172A",
-        weight: 2.2,
-        opacity: 0.9,
+        color: "#38BDF8",
+        weight: 2.6,
+        opacity: 0.95,
         dashArray: "7 5",
-        fill: false,
+        fill: true,
+        fillColor: "#38BDF8",
+        fillOpacity: 0.14,
       },
     }).addTo(state.kavlingOutlineGroup);
   }
@@ -2522,7 +2524,7 @@
             (acc, f) => acc + Number(f.properties.beta_mean || 0) * Number(f.properties.luas_m2 || 0),
             0
           ) / totalLuas
-        : 2.5;
+        : null;
 
     const propZona = summary.proporsi_zona || {
       Hijau: { luas_m2: 0, persen: 0 },
@@ -2571,9 +2573,9 @@
 
         <div class="kavling-area">
           <span class="kavling-area-label">Luas poligon kavling</span>
-          <div class="kavling-area-value">${formatAngka(luasPoligon, 1)} <small>m�</small></div>
+          <div class="kavling-area-value">${formatAngka(luasPoligon, 1)} <small>m²</small></div>
           <div class="kavling-area-sub">
-            � ${formatAngka(luasPoligon / 10000, 3)} ha � ${features.length} segmen spasial � cakupan data penilaian SPK ${cakupanLabel}%
+            · ${formatAngka(luasPoligon / 10000, 3)} ha · ${features.length} segmen spasial · cakupan data penilaian SPK ${cakupanLabel}%
           </div>
           <div class="kavling-coverage-note ${cakupanRendah ? "is-low" : ""}">
             ${cakupanRendah ? "Sebagian poligon tidak tercakup layer kerawanan. Area yang tidak tercakup tidak boleh dianggap aman." : "Cakupan layer kerawanan memadai untuk evaluasi awal."}
@@ -2592,11 +2594,11 @@
           </div>
           <div class="kavling-kpi">
             <span class="kavling-kpi-label">Rerata lereng</span>
-            <span class="kavling-kpi-value">${formatAngka(betaKavling, 2)}°</span>
+            <span class="kavling-kpi-value">${betaKavling != null ? formatAngka(betaKavling, 2) + "°" : "-"}</span>
           </div>
           <div class="kavling-kpi">
             <span class="kavling-kpi-label">Zona dominan</span>
-            <span class="kavling-kpi-value">${pctMerah >= pctKuning && pctMerah >= pctHijau ? "Merah" : pctKuning >= pctHijau ? "Kuning" : "Hijau"}</span>
+            <span class="kavling-kpi-value">${features.length === 0 ? "Tidak ada data" : pctMerah >= pctKuning && pctMerah >= pctHijau ? "Merah" : pctKuning >= pctHijau ? "Kuning" : "Hijau"}</span>
           </div>
         </div>
 
@@ -2788,19 +2790,19 @@
       const custom = assessment.active && assessment.active.profile === "custom";
       if (custom) {
         el.innerHTML = `
-          <div class="legend-title">SPK aktif � indeks kustom (belum terkalibrasi)</div>
-          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[0].fill};border:1px solid ${SPK_CUSTOM_RAMP[0].border};"></span><span><b>1,00 � 1,80</b> kontribusi rendah</span></div>
-          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[1].fill};border:1px solid ${SPK_CUSTOM_RAMP[1].border};"></span><span><b>&gt;1,80 � 2,60</b></span></div>
-          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[2].fill};border:1px solid ${SPK_CUSTOM_RAMP[2].border};"></span><span><b>&gt;2,60 � 3,40</b></span></div>
-          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[3].fill};border:1px solid ${SPK_CUSTOM_RAMP[3].border};"></span><span><b>&gt;3,40 � 4,20</b></span></div>
-          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[4].fill};border:1px solid ${SPK_CUSTOM_RAMP[4].border};"></span><span><b>&gt;4,20 � 5,00</b> kontribusi tinggi</span></div>
+          <div class="legend-title">SPK aktif · indeks kustom (belum terkalibrasi)</div>
+          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[0].fill};border:1px solid ${SPK_CUSTOM_RAMP[0].border};"></span><span><b>1,00 – 1,80</b> kontribusi rendah</span></div>
+          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[1].fill};border:1px solid ${SPK_CUSTOM_RAMP[1].border};"></span><span><b>&gt;1,80 – 2,60</b></span></div>
+          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[2].fill};border:1px solid ${SPK_CUSTOM_RAMP[2].border};"></span><span><b>&gt;2,60 – 3,40</b></span></div>
+          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[3].fill};border:1px solid ${SPK_CUSTOM_RAMP[3].border};"></span><span><b>&gt;3,40 – 4,20</b></span></div>
+          <div class="legend-row"><span class="legend-swatch" style="background:${SPK_CUSTOM_RAMP[4].fill};border:1px solid ${SPK_CUSTOM_RAMP[4].border};"></span><span><b>&gt;4,20 – 5,00</b> kontribusi tinggi</span></div>
           <div class="legend-note">Skala indeks kustom bukan Zona Hijau/Kuning/Merah. FS tetap terpisah.</div>
         `;
       } else {
         el.innerHTML = `
-          <div class="legend-title">SPK aktif � profil riset standar</div>
+          <div class="legend-title">SPK aktif · profil riset standar</div>
           <div class="legend-row"><span class="legend-swatch" style="background:#10b981;"></span><span><b>Zona Hijau</b> skor &lt; 2,20</span></div>
-          <div class="legend-row"><span class="legend-swatch" style="background:#f59e0b;"></span><span><b>Zona Kuning</b> skor 2,20 � 3,40</span></div>
+          <div class="legend-row"><span class="legend-swatch" style="background:#f59e0b;"></span><span><b>Zona Kuning</b> skor 2,20 – 3,40</span></div>
           <div class="legend-row"><span class="legend-swatch" style="background:#ef4444;"></span><span><b>Zona Merah</b> skor &gt; 3,40</span></div>
           <div class="legend-note">Infinite Slope FS ditampilkan terpisah dan tidak digabung ke WLC.</div>
         `;
